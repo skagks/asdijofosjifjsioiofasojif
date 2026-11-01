@@ -20,7 +20,8 @@ from mhwmm import bisect, matfix
 from mhwmm.cli import main
 from mhwmm.equip import pathlist as equip_pathlist, retarget
 from mhwmm.equip.model import Target
-from mhwmm.manager import RETARGET_BODY, InstallError, ModManager, _chained_recipe, retarget_aliases
+from mhwmm.equip.catalog import Catalog
+from mhwmm.manager import RETARGET_BODY, InstallError, ModManager, _chained_recipe, _design_notes, retarget_aliases
 from mhwmm.matfix import pak, rsz
 from mhwmm.matfix.game import GameIndex
 from mhwmm.matfix.mdf2 import Mdf2File, assemble_mdf2, extract_material
@@ -48,6 +49,11 @@ WTEX_A = "Art/Model/Item/it02/00/0029/textures/it0200_0029_0_ALBD.tex"
 WTEX_B = "Art/Model/Item/it02/00/0028/textures/it0200_0028_0_ALBD.tex"
 WPFB_B = N + "GameDesign/Equip/_Prefab/Weapon/wp02/00/0028/it0200_0028_0.pfb.18"
 TEX, MESH = b"TEX\x00" + bytes(60), b"MESH" + bytes(60)
+# the plan's note on a move of the female Trial (타입 2) to equipment of type 1 (``label``: the target as it names it)
+TYPE_NOTE = ("원래 장비는 타입 2(여성용 디자인)인데 고른 장비({label})는 타입 1(남성용 디자인)입니다. 게임에서 그 장비를 "
+             "타입 1로 만들어 입을 때만 모습이 바뀝니다. 타입 2로 입는다면 타입 2인 장비를 고르세요.")
+# the same of a mod made by a move, moved again from where that put its files (the Trial's type 2: named)
+MOVED_NOTE = TYPE_NOTE.replace("원래 장비는", "이 모드를 옮겨 오기 전의 장비(시험 004-001)는")
 SHORT = R.PARAM_FIELDS[:-1]  # the hair list's settings type before it got _Child: the game's file is newer
 
 
@@ -293,7 +299,7 @@ def test_the_command_line_adds_the_body(library, capsys):
     data = str(m.data_dir)
     assert main(["--data-dir", data, "retarget", "Bunny", "--from", "armor/004/001", "--to", "armor/004/000",
                  "--keep-original", "--no-deploy"]) == 0
-    assert "시험 (armor/f/004/001) → 시험 (armor/f/004/000)" in capsys.readouterr().out
+    assert "시험 (armor/f/004/001 · 타입 2) → 시험 (armor/f/004/000 · 타입 1)" in capsys.readouterr().out
     assert main(["--data-dir", data, "retarget", "Bunny", "--to", "armor/004/000", "--no-deploy"]) == 0
     after = ModManager(data)
     made = [x for x in after.mods if x.retarget]
@@ -312,9 +318,9 @@ def test_the_command_line_moves_both_bodies_without_asking(library, tmp_path, ca
         N + MALE_HELM_A + ".mesh.241111606": MESH, N + MALE_HELM_A + ".mdf2.45": mdf2("helm")})
     assert m.retarget_sources(both.id) == [A, Target("armor", "m/004/001")]  # one design, two bodies
     data = str(m.data_dir)
-    for to, line in (("armor/m/004/000", "(armor/m/004/001) → 시험 (armor/m/004/000)"),
-                     ("armor/f/004/000", "(armor/f/004/001) → 시험 (armor/f/004/000)"),
-                     ("armor/004/000", "(armor/f/004/001) → 시험 (armor/f/004/000)")):
+    for to, line in (("armor/m/004/000", "(armor/m/004/001 · 타입 2) → 시험 (armor/m/004/000 · 타입 1)"),
+                     ("armor/f/004/000", "(armor/f/004/001 · 타입 2) → 시험 (armor/f/004/000 · 타입 1)"),
+                     ("armor/004/000", "(armor/f/004/001 · 타입 2) → 시험 (armor/f/004/000 · 타입 1)")):
         assert main(["--data-dir", data, "retarget", "Both", "--to", to, "--dry-run"]) == 0
         out = capsys.readouterr().out
         assert line in out and "옮길 파일 4개" in out  # both bodies whichever was named
@@ -635,9 +641,11 @@ def test_the_command_line(library, capsys):
     data = str(m.data_dir)
     assert main(["--data-dir", data, "retarget", "Bunny", "--to", "armor/f/004/000", "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Bunny: 시험 (armor/f/004/001) → 시험 (armor/f/004/000)" in out
+    # the design types as the window shows them, and the plan's note that the target is of the other type
+    assert "Bunny: 시험 (armor/f/004/001 · 타입 2) → 시험 (armor/f/004/000 · 타입 1)" in out
     assert "옮길 파일 4개 · 그대로 넣을 파일 0개 · 넣지 않을 파일 2개" in out and "--dry-run" in out
     assert "참고: 게임 폴더(natives) 밖의 파일 1개" in out
+    assert f"  참고: {TYPE_NOTE.format(label='시험 004-000')}\n" in out
     assert len(ModManager(m.data_dir).mods) == 3
 
     assert main(["--data-dir", data, "retarget", "Bunny", "--to", "weapon/02/000028", "--dry-run"]) == 1
@@ -988,14 +996,15 @@ def test_the_command_line_part_by_part(duo_library, capsys):
     assert main(["--data-dir", data, "retarget", "Duo", "--to", "armor/f/004/000", "--to", "body=armor/f/005/000",
                  "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Duo: 시험 (armor/f/004/001) → 부위마다 다른 장비" in out
-    assert "  머리 → 시험 (armor/f/004/000)\n  몸통 → 방어구 005-000 (armor/f/005/000)\n  옮길 파일 7개" in out
+    assert "Duo: 시험 (armor/f/004/001 · 타입 2) → 부위마다 다른 장비" in out
+    assert "  머리 → 시험 (armor/f/004/000 · 타입 1)\n  몸통 → 방어구 005-000 (armor/f/005/000)\n  옮길 파일 7개" in out
+    assert f"  참고: {TYPE_NOTE.format(label='머리: 시험 004-000')}\n" in out  # (not the body: its type is not known)
     assert "부위:" not in out  # (only the parts Duo changes, not every part to the default)
 
     assert main(["--data-dir", data, "retarget", "Duo", "--to", "머리=armor/004/000", "--to", "몸통=armor/m/005/000",
                  "--keep-original", "--no-deploy"]) == 0  # (the body of a key is the original's)
     out = capsys.readouterr().out
-    assert "  머리 → 시험 (armor/f/004/000)\n  몸통 → 방어구 005-000 (armor/f/005/000)" in out
+    assert "  머리 → 시험 (armor/f/004/000 · 타입 1)\n  몸통 → 방어구 005-000 (armor/f/005/000)" in out
     assert "새 모드: Duo → 머리 시험 · 몸통 방어구 005-000  (7개 파일, 켜짐)" in out
     made = ModManager(data).find("Duo → 머리 시험 · 몸통 방어구 005-000")
     assert made.retarget["to"] == {"helm": "f/004/000", "body": "f/005/000"}
@@ -1008,7 +1017,8 @@ def test_the_command_line_part_by_part(duo_library, capsys):
     assert main(["--data-dir", data, "retarget", "Duo", "--to", "armor/f/005/000", "--to", "helm=armor/f/005/000",
                  "--dry-run"]) == 0
     out = capsys.readouterr().out
-    assert "Duo: 시험 (armor/f/004/001) → 방어구 005-000 (armor/f/005/000)" in out and "부위: 머리, 몸통\n" in out
+    assert "Duo: 시험 (armor/f/004/001 · 타입 2) → 방어구 005-000 (armor/f/005/000)" in out and "부위: 머리, 몸통\n" in out
+    assert "타입 1(남성용 디자인)" not in out
 
     for args, error in ((["--to", "helm=armor/f/004/000", "--parts", "body"], "--parts에 없는 부위의 --to입니다: 머리"),
                         (["--to", "helm=armor/f/004/000", "--parts", "helm,body"], "고르지 않은 부위입니다: 몸통"),
@@ -1021,3 +1031,167 @@ def test_the_command_line_part_by_part(duo_library, capsys):
     assert main(["--data-dir", data, "retarget", "Duo", "--to", "helm=armor/f/004/001", "--to", "body=armor/f/005/000",
                  "--dry-run"]) == 1
     assert "머리: 원래 장비와 같은 장비입니다" in capsys.readouterr().err
+
+
+# ---- armor's two designs (타입 1 · 타입 2) ---------------------------------------------------------------------
+def typed_catalog() -> Catalog:
+    """A catalog of female armor in both designs: 가나 (045, two designs), 다라 (060, type 1 only listed), 로나 (050,
+    one folder for both), 무명 (099, no design said) and 호프 (087, type 2 only listed); a male 가나 too."""
+    def entry(names, design=None, single=False):
+        found = {"names": names, "single_design": single}
+        if design is not None:
+            found["design"] = design
+        return found
+
+    return Catalog({"items": {"armor": {
+        "f/034/001": entry(["원래"], 2), "f/045/000": entry(["가나 갑옷", "가나 갑옷 β"], 1),
+        "f/045/001": entry(["가나 갑옷", "가나 갑옷 β"], 2), "f/060/000": entry(["다라 갑옷"], 1),
+        "f/050/000": entry(["로나 갑옷"], 1, single=True), "f/099/000": entry(["무명 갑옷"]),
+        "f/087/001": entry(["호프 갑옷"], 2), "m/045/001": entry(["가나 갑옷"], 2)}}})
+
+
+TYPED = Target("armor", "f/034/001")  # typed_catalog's type-2 source
+GANA_1, GANA_2 = Target("armor", "f/045/000"), Target("armor", "f/045/001")
+DARA_1, LONA, NAMELESS = Target("armor", "f/060/000"), Target("armor", "f/050/000"), Target("armor", "f/099/000")
+HOPE_2 = Target("armor", "f/087/001")
+
+
+def test_design_types_of_armor(library, tmp_path):
+    """The catalog's design type of two-design armor; one folder for both, other equipment and what the catalog
+    does not know are left out; nothing without a game."""
+    m, _mod, _first, _last = library
+    helm = Target("armor", "f/004/001", "helm")
+    asked = [A, B, helm, Target("armor", "m/004/000"), Target("armor", "m/060/000"), THIRD,
+             Target("weapon", "02/000028"), Target("palico", "062")]
+    assert m.retarget_designs(asked) == {A: 2, B: 1, helm: 2, Target("armor", "m/004/000"): 1}
+    assert ModManager(tmp_path / "nothing").retarget_designs([A, B]) == {}  # (the folder digits do not say it)
+
+
+def test_choices_of_the_same_design_type_first(tmp_path, monkeypatch):
+    m = ModManager(tmp_path / "data")
+    catalog = typed_catalog()
+    monkeypatch.setattr(m, "equipment_catalog", lambda *a, **k: catalog)
+    # type 2 (and one design or not known) by name, then type 1 by name; the same body only
+    assert m.retarget_choices(TYPED) == [(GANA_2, "가나 갑옷 · 가나 갑옷 β"), (LONA, "로나 갑옷"),
+                                         (NAMELESS, "무명 갑옷"), (HOPE_2, "호프 갑옷"),
+                                         (GANA_1, "가나 갑옷 · 가나 갑옷 β"), (DARA_1, "다라 갑옷")]
+    assert m.retarget_designs([TYPED, GANA_1, LONA, NAMELESS]) == {TYPED: 2, GANA_1: 1}
+    # a source of no known type: by name only
+    assert [t for t, _name in m.retarget_choices(NAMELESS)] == [GANA_1, GANA_2, DARA_1, LONA, TYPED, HOPE_2]
+
+
+def test_a_note_on_equipment_of_the_other_type():
+    """One sentence per target of the other type, named by its first name and numbers (the parts going to it first
+    for a map); none for the same type, one design, a type not known, a weapon or no catalog."""
+    catalog = typed_catalog()
+    gana = ("원래 장비는 타입 2(여성용 디자인)인데 고른 장비({})는 타입 1(남성용 디자인)입니다. 게임에서 그 장비를 "
+            "타입 1로 만들어 입을 때만 모습이 바뀝니다. 타입 2로 입는다면 타입 2인 장비를 고르세요.")
+    assert _design_notes(catalog, TYPED, GANA_1) == [gana.format("가나 갑옷 045-000")]
+    assert _design_notes(catalog, TYPED.with_part("helm"), GANA_1.with_part("helm")) == [gana.format("가나 갑옷 045-000")]
+    assert _design_notes(catalog, TYPED, {"helm": GANA_1, "body": GANA_1, "arm": HOPE_2, "leg": DARA_1}) == [
+        gana.format("머리 · 몸통: 가나 갑옷 045-000"), gana.format("다리: 다라 갑옷 060-000")]
+    for target in (GANA_2, LONA, NAMELESS, THIRD, {"helm": GANA_2, "body": LONA}):
+        assert _design_notes(catalog, TYPED, target) == [], target
+    assert _design_notes(catalog, NAMELESS, GANA_1) == []  # (the original's type not known)
+    assert _design_notes(catalog, Target("weapon", "02/000029"), Target("weapon", "02/000028")) == []
+    assert _design_notes(None, TYPED, GANA_1) == []
+    # files a move put on 가나 갑옷 (type 1) from the type-2 original: compared with and named by where they came from
+    moved = gana.replace("원래 장비는", "이 모드를 옮겨 오기 전의 장비(원래 034-001)는")
+    assert _design_notes(catalog, GANA_1, DARA_1, TYPED) == [moved.format("다라 갑옷 060-000")]
+    assert _design_notes(catalog, GANA_1, GANA_2, TYPED) == []
+    plain = _design_notes(catalog, GANA_1, GANA_2)  # (from the source itself: as without, "원래 장비")
+    assert _design_notes(catalog, GANA_1, GANA_2, GANA_1) == plain and plain[0].startswith("원래 장비는 타입 1")
+    unnamed = Catalog({"items": {"armor": {"f/034/001": {"design": 2}, "f/045/000": {"design": 1}}}})
+    assert _design_notes(unnamed, TYPED, GANA_1) == [gana.format("045-000")]  # (numbers alone)
+
+
+def test_the_plan_says_when_the_target_is_of_the_other_type(duo_library):
+    """A note, not an error: the mod can still be made (worn in that type it is what the user wants)."""
+    m, duo = duo_library
+    plan = m.plan_retarget(duo.id, A, B, parts=["helm"])  # (the game has no female body of B)
+    assert plan.ok and plan.notes.count(TYPE_NOTE.format(label="시험 004-000")) == 1
+    mixed = m.plan_retarget(duo.id, A, MIXED)  # (the body's target is not in the catalog: its type not known)
+    assert mixed.ok and [n for n in mixed.notes if "타입 1(남성용 디자인)" in n] == [
+        TYPE_NOTE.format(label="머리: 시험 004-000")]
+    unknown = m.plan_retarget(duo.id, A, THIRD)
+    assert unknown.ok and not any("타입" in n for n in unknown.notes)
+    weapon = m.plan_retarget(duo.id, Target("weapon", "02/000029"), Target("weapon", "02/000028"))
+    assert not any("타입" in n for n in weapon.notes)
+
+
+def test_a_mod_moved_to_the_other_type_says_so(library):
+    """retarget_mismatch: the plan's sentence for a mod made of armor moved to the other type, from the catalog
+    already read (never read from the cache on disk, nor while a worker has it); "" for any other mod."""
+    import threading
+
+    m, mod, _first, _last = library
+    new = m.create_retarget(mod.id, A, B, disable_original=False)
+    assert m.retarget_mismatch(new.id) == TYPE_NOTE.format(label="시험 004-000")
+    assert m.retarget_mismatch(mod.id) == ""  # (not moved)
+    # not read yet in this run (only cached on disk): unknown for now
+    again = ModManager(m.data_dir)
+    assert again.retarget_mismatch(new.id) == "" and again._equip_catalog is None
+    # a worker has the catalog: unknown for now (the GUI thread does not wait)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with m._equip_lock:
+            held.set()
+            release.wait(10)
+
+    worker = threading.Thread(target=hold)
+    worker.start()
+    try:
+        held.wait(10)
+        assert m.retarget_mismatch(new.id) == ""
+    finally:
+        release.set()
+        worker.join()
+    assert m.retarget_mismatch(new.id) != ""
+    # each part to its own: the part of the other type; the same type, a weapon, a recipe that does not read: ""
+    for recipe, text in (({"to": {"helm": "f/004/000", "body": "f/005/000"}}, TYPE_NOTE.format(label="머리: 시험 004-000")),
+                         ({"to": "f/004/001"}, ""), ({"to": "f/005/000"}, ""), ({"kind": "weapon"}, ""),
+                         ({"to": None}, ""), ({"from": None}, "")):
+        new.retarget = {"kind": "armor", "from": "f/004/001", "to": "f/004/000", **recipe}
+        assert m.retarget_mismatch(new.id) == text, recipe
+    del new.retarget["to"]
+    assert m.retarget_mismatch(new.id) == ""
+
+
+def third_of_type(m, design: int):
+    """THIRD in the catalog read, as an armor of ``design`` named 셋째 갑옷."""
+    version, catalog = m._equip_catalog
+    items = catalog.data["items"]
+    armor = {**items["armor"], THIRD.key: {"names": ["셋째 갑옷"], "design": design, "single_design": False}}
+    m._equip_catalog = (version, Catalog({**catalog.data, "items": {**items, "armor": armor}}))
+
+
+def test_a_moved_mod_is_of_the_type_it_was_made_for(library):
+    """The files a move put on other equipment are of the design they came from (retarget_design_of, the recipe's
+    "from"): moved again, the plan's note compares with that type and names that equipment (the window's 원래 장비
+    is where the files are), as the info tab of the mod made then compares (its chained recipe is from the first
+    equipment); back to that type, nothing to say."""
+    m, mod, _first, _last = library
+    new = m.create_retarget(mod.id, A, B, disable_original=False)  # Bunny (type 2) to the type-1 B
+    assert m.retarget_mismatch(new.id) == TYPE_NOTE.format(label="시험 004-000")
+    assert m.retarget_sources(new.id) == [B]
+    assert m.retarget_design_of(new.id, B) == 2 and m.retarget_design_of(mod.id, A) == 2
+    assert m.retarget_design_of(new.id, Target("armor", "m/004/000")) == 2  # (the other body's files moved too)
+    assert m.retarget_design_of(mod.id, B) == 1  # (not moved there: the equipment's own)
+    assert m.retarget_design_of(new.id, Target("weapon", "02/000028")) is None
+    back = m.plan_retarget(new.id, B, A)
+    assert back.ok and not any("타입" in note for note in back.notes)
+    for design, note, mismatch in ((1, MOVED_NOTE.format(label="셋째 갑옷 005-000"),
+                                    TYPE_NOTE.format(label="셋째 갑옷 005-000")), (2, "", "")):
+        third_of_type(m, design)
+        plan = m.plan_retarget(new.id, B, THIRD)
+        assert plan.ok and [n for n in plan.notes if "타입" in n] == ([note] if note else []), design
+        made = m.create_retarget(new.id, B, THIRD, disable_original=False)
+        assert made.retarget["from"] == A.key and m.retarget_mismatch(made.id) == mismatch
+        assert m.retarget_design_of(made.id, THIRD) == 2
+    # each part to its own: the files on either are the original's; a recipe that does not read: the source's own
+    new.retarget = {**new.retarget, "to": {"helm": B.key, "body": THIRD.key}}
+    assert m.retarget_design_of(new.id, THIRD) == 2 and m.retarget_design_of(new.id, B) == 2
+    for recipe in ({"kind": "weapon"}, {"from": None}, {"to": None}, {"to": ["f/004/000"]}):
+        new.retarget = {"kind": "armor", "from": A.key, "to": B.key, **recipe}
+        assert m.retarget_design_of(new.id, B) == 1, recipe

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 import pytest
 
 from conftest import make_tree, make_zip
-from test_modtool_gui import patch_window
+from test_modtool_gui import patch_window, wide_list_notes
 from mhwmm.equip.model import PART_LABELS, Target
 from mhwmm.equip.retarget import Move, Plan, RetargetError, Slot
 
@@ -219,7 +219,10 @@ def test_dialog_lists_the_equipment_and_shows_the_plan(env):
         assert dialog.parts_tree.selection() == ("helm", "body")
         assert dialog.pick_hint.cget("text") == "머리 · 몸통에 입힐 장비를 고르세요"
         assert not enabled(dialog.all_button) and not enabled(dialog.clear_button)
-        assert "남성용·여성용" in dialog.kind_note.cget("text")
+        # both bodies together; the design types (타입 1 · 타입 2) in a line of their own
+        assert dialog.kind_note.cget("text").splitlines() == [
+            "방어구는 남성·여성 체형 파일을 함께 옮깁니다. 부위마다 타입 1(남성용)·타입 2(여성용) 디자인으로 만들어 입습니다.",
+            "게임에서 그 장비를 원래 모드와 같은 타입으로 입어야 모습이 바뀝니다."]
         assert rows(dialog) == [("가나 갑옷 · 가나 갑옷 β", "045-002"), ("다라 갑옷", "060-000"), ("로나 갑옷", "050-000")]
         assert dialog.shown_text() == "옮길 장비를 목록에서 고르세요." and not enabled(dialog.create_button)
 
@@ -540,6 +543,208 @@ def test_plan_text_parts_hint_and_fills():
                        mapping_lines(["helm", "body"], {"helm": GANA}, names))
     assert pieces[:3] == [("머리 → 가나 갑옷 (045-002)\n", ()), ("몸통은 옮기지 않습니다\n", ("muted",)),
                           ("옮길 파일 1개\n", ("lead", "gap"))]
+
+
+# ---- armor's two designs (타입 1 · 타입 2) ---------------------------------------------------------------------
+GANA_1, GANA_2 = Target("armor", "f/045/000"), Target("armor", "f/045/001")
+DARA_1, DARA_2 = Target("armor", "f/060/000"), Target("armor", "f/060/001")
+# the list in manager.retarget_choices' order (the source's type first); 로나 갑옷 has one design folder for both
+TYPED_CHOICES = [(GANA_2, "가나 갑옷 · 가나 갑옷 β"), (DARA_2, "다라 갑옷"), (LONA, "로나 갑옷"),
+                 (GANA_1, "가나 갑옷 · 가나 갑옷 β"), (DARA_1, "다라 갑옷")]
+DESIGNS = {ARMOR: 2, GANA_1: 1, GANA_2: 2, DARA_1: 1, DARA_2: 2}  # (ARMOR, the mods' source: type 2)
+
+
+def typed(m, monkeypatch) -> list:
+    """The armor list with both design types (weapons as before) and manager.retarget_designs of them; returns
+    what retarget_designs was asked (the targets, on the GUI thread or not)."""
+    asked = []
+
+    def choices(source, progress=None):
+        return list(TYPED_CHOICES) if source.kind == "armor" else list(CHOICES[source.kind])
+
+    def designs(targets):
+        targets = list(targets)
+        asked.append((targets, on_gui_thread()))
+        return {t: DESIGNS[t] for t in targets if t in DESIGNS}
+
+    monkeypatch.setattr(m, "retarget_choices", choices)
+    monkeypatch.setattr(m, "retarget_designs", designs, raising=False)
+    return asked
+
+
+def test_the_code_text():
+    from mhwmm.retargetview import code_text
+
+    assert code_text(GANA_1, DESIGNS) == "045-000 · 타입 1" and code_text(GANA_2, DESIGNS) == "045-001 · 타입 2"
+    assert code_text(LONA, DESIGNS) == "050-000" and code_text(BLADES_B, DESIGNS) == "00-0031"
+
+
+def test_the_list_shows_the_original_mods_design_type(env, monkeypatch):
+    """Armor of the source's type (and of one design) only, with the type in the 번호 column; 다른 타입의 장비도
+    보기 shows the rest; a search looks among what the filter shows; equipment a part was given stays in the table
+    when the filter hides it. The types are read with the list, off the GUI thread; the box is there only for
+    armor of a known type with the other type in the list, and the window keeps its size either way."""
+    from mhwmm.retargetview import RetargetDialog
+
+    app, m, mods, fake = env
+    root = app.root
+    asked = typed(m, monkeypatch)
+    dialog = RetargetDialog(root, app, mods["Armor"].id, ARMOR)
+    try:
+        size = (dialog.winfo_reqwidth(), dialog.winfo_reqheight())
+        assert not shown(dialog.other_check)  # (until the list is read: nothing came back yet)
+        dialog.deiconify()
+        pump(root, lambda: dialog.tree.get_children())
+        # the mod's type with its sources (retarget_design_of: the armor's), the list's with the list
+        assert asked == [([ARMOR], False), ([t for t, _name in TYPED_CHOICES], False)]
+        assert rows(dialog) == [("가나 갑옷 · 가나 갑옷 β", "045-001 · 타입 2"), ("다라 갑옷", "060-001 · 타입 2"),
+                                ("로나 갑옷", "050-000")]
+        assert dialog.list_note.cget("text") == "타입 2 장비 3개 (원래 모드가 타입 2 디자인)"
+        assert shown(dialog.other_check) and not dialog.other_var.get()
+        assert dialog.other_check.cget("text").strip() == "다른 타입의 장비도 보기"
+        root.update()
+        assert (dialog.winfo_reqwidth(), dialog.winfo_reqheight()) == size
+        base = app.theme.fonts["base"]
+        if base.measure("가") >= base.measure("0"):  # (venv310's Tk here: no font draws Hangul, widths say nothing)
+            assert wide_list_notes(dialog) == []  # (the longest notes fit the column on this screen)
+
+        # the search looks among the type shown, and says when only the other type has it
+        dialog.search_var.set("가나")
+        assert rows(dialog) == [("가나 갑옷 · 가나 갑옷 β", "045-001 · 타입 2")]
+        assert dialog.list_note.cget("text") == "타입 2 장비 1개 (전체 3개)"
+        dialog.search_var.set("045-000")
+        assert rows(dialog) == [] and dialog.list_note.cget("text") == "타입 2에는 없고 다른 타입에 1개 있습니다"
+        dialog.search_var.set("타입 1")  # (the type is searched too)
+        assert rows(dialog) == [] and dialog.list_note.cget("text") == "타입 2에는 없고 다른 타입에 2개 있습니다"
+        dialog.search_var.set("없는 장비")
+        assert dialog.list_note.cget("text") == "검색에 맞는 장비가 없습니다."
+        dialog.search_var.set("")
+
+        # the box shows both types (as retarget_choices orders them); a part given one of the other type
+        dialog.other_check.invoke()
+        assert dialog.other_var.get() and len(rows(dialog)) == 5 and dialog.list_note.cget("text") == "장비 5개"
+        assert rows(dialog)[3] == ("가나 갑옷 · 가나 갑옷 β", "045-000 · 타입 1")
+        dialog.search_var.set("타입 1")
+        assert [code for _name, code in rows(dialog)] == ["045-000 · 타입 1", "060-000 · 타입 1"]
+        assert dialog.list_note.cget("text") == "장비 2개 (전체 5개)"
+        dialog.search_var.set("")
+        choose_rows(dialog, "helm")
+        dialog.tree.selection_set(next(i for i, t in dialog.pages["retarget"].rows.items() if t == GANA_1))
+        pump(root, lambda: "옮길 파일" in dialog.shown_text())
+        assert dialog.assigned == {"helm": GANA_1}
+        assert part_table(dialog) == [("머리", "가나 갑옷", "045-000 · 타입 1"), ("몸통", "옮기지 않음", "")]
+
+        # the box off: hidden from the list, still the part's (and still the plan's: its note says the rest)
+        dialog.other_check.invoke()
+        assert len(rows(dialog)) == 3 and dialog.tree.selection() == ()
+        assert dialog.assigned == {"helm": GANA_1} and part_table(dialog)[0] == ("머리", "가나 갑옷", "045-000 · 타입 1")
+        assert fake.plans[-1][2:] == (GANA_1, ("helm",)) and enabled(dialog.create_button)
+        dialog.tree.selection_set("1")  # (the helm row still selected: 다라 갑옷 of type 2 instead)
+        root.update()
+        assert dialog.assigned == {"helm": DARA_2} and part_table(dialog)[0] == ("머리", "다라 갑옷", "060-001 · 타입 2")
+
+        # a weapon: no types, no box (its state kept for the armor)
+        dialog.other_check.invoke()
+        dialog.source_box.current(1)
+        dialog.source_box.event_generate("<<ComboboxSelected>>")
+        pump(root, lambda: rows(dialog) == [("쌍검 나", "00-0031"), ("쌍검 다", "00-0044")])
+        assert not shown(dialog.other_check) and dialog.list_note.cget("text") == "장비 2개"
+        dialog.source_box.current(0)
+        dialog.source_box.event_generate("<<ComboboxSelected>>")
+        assert shown(dialog.other_check) and dialog.other_var.get() and len(rows(dialog)) == 5
+        assert len(asked) == 3  # (each source's list once)
+        root.update()
+        assert (dialog.winfo_reqwidth(), dialog.winfo_reqheight()) == size
+
+        # another mod: the box off again (and gone until its list is there)
+        dialog.mod_box.current(dialog.mod_ids.index(mods["Helm"].id))
+        dialog.mod_box.event_generate("<<ComboboxSelected>>")
+        assert not dialog.other_var.get() and not shown(dialog.other_check)
+        pump(root, lambda: dialog.source == ARMOR and dialog.tree.get_children())
+        assert shown(dialog.other_check) and len(rows(dialog)) == 3
+    finally:
+        if not dialog.closed:
+            dialog.destroy()
+
+
+def test_a_moved_mod_lists_the_type_it_was_made_for(env, monkeypatch):
+    """A mod made by moving another (Mod.retarget) is of the design its files came from, whatever the type of the
+    equipment they were put on: the list shows that type first and only it by default, and says so."""
+    from mhwmm.retargetview import RetargetDialog
+
+    app, m, mods, fake = env
+    root = app.root
+    asked = typed(m, monkeypatch)
+    mod = mods["Helm"]  # (its files on ARMOR, of type 2: there from the type-1 가나 갑옷)
+    mod.retarget = {"format": 2, "kind": "armor", "from": GANA_1.key, "to": ARMOR.key, "parts": ["helm", "body"],
+                    "moves": [], "pak_moves": []}
+    dialog = RetargetDialog(root, app, mod.id, ARMOR)
+    try:
+        pump(root, lambda: dialog.tree.get_children())
+        assert asked[0] == ([GANA_1], False)  # (off the GUI thread, with the sources)
+        assert rows(dialog) == [("가나 갑옷 · 가나 갑옷 β", "045-000 · 타입 1"), ("다라 갑옷", "060-000 · 타입 1"),
+                                ("로나 갑옷", "050-000")]
+        assert dialog.list_note.cget("text") == "타입 1 장비 3개 (원래 모드가 타입 1 디자인)"
+        assert shown(dialog.other_check)
+        dialog.other_check.invoke()  # (that type first, as for a mod of it)
+        assert [target for target in dialog.pages["retarget"].rows.values()] == [GANA_1, DARA_1, LONA, GANA_2, DARA_2]
+        # another mod of the same source: its own type (the list read once)
+        dialog.mod_box.current(dialog.mod_ids.index(mods["Armor"].id))
+        dialog.mod_box.event_generate("<<ComboboxSelected>>")
+        pump(root, lambda: dialog.source == ARMOR and dialog.tree.get_children())
+        assert rows(dialog)[0] == ("가나 갑옷 · 가나 갑옷 β", "045-001 · 타입 2") and len(rows(dialog)) == 3
+        assert asked == [([GANA_1], False), ([t for t, _name in TYPED_CHOICES], False), ([ARMOR], False)]
+    finally:
+        if not dialog.closed:
+            dialog.destroy()
+
+
+def test_no_box_without_the_types(env, monkeypatch):
+    """Types not known (no game), or the source's not known, or no target of the other type: every target, no box."""
+    from mhwmm.retargetview import RetargetDialog
+
+    app, m, mods, fake = env
+    root = app.root
+    asked = typed(m, monkeypatch)
+    for designs, expected in (({}, 5), ({GANA_1: 1, GANA_2: 2}, 5), ({ARMOR: 2, GANA_2: 2, DARA_2: 2}, 5)):
+        monkeypatch.setattr(m, "retarget_designs", lambda targets, d=designs: {t: d[t] for t in targets if t in d})
+        dialog = RetargetDialog(root, app, mods["Helm"].id, ARMOR)
+        try:
+            pump(root, lambda: dialog.tree.get_children())
+            assert len(rows(dialog)) == expected and not shown(dialog.other_check), designs
+            assert dialog.list_note.cget("text") == "장비 5개"
+        finally:
+            dialog.destroy()
+    assert asked == []
+
+
+def test_the_info_tab_says_a_mod_went_to_the_other_type(env, monkeypatch):
+    """A mod made of armor moved to equipment of the other design type: a warning in the info tab, from the
+    catalog already read (none before)."""
+    from mhwmm.equip.catalog import Catalog
+
+    app, m, mods, fake = env
+    mod = mods["Helm"]
+    mod.retarget = {"format": 2, "kind": "armor", "from": "f/004/001", "to": "f/045/000", "parts": ["helm", "body"],
+                    "moves": [], "pak_moves": []}
+    app.tree.selection_set(mod.id)
+    app._update_details()
+    assert "다른 타입의 장비로 옮긴 모드입니다" not in app.info_text.get("1.0", "end")  # (no catalog read yet)
+    catalog = Catalog({"items": {"armor": {"f/004/001": {"names": ["시험"], "design": 2},
+                                           "f/045/000": {"names": ["가나 갑옷"], "design": 1},
+                                           "f/045/001": {"names": ["가나 갑옷"], "design": 2}}}})
+    m._equip_catalog = (m.game_version(), catalog)
+    app._update_details()
+    info = app.info_text.get("1.0", "end")
+    assert ("\n다른 타입의 장비로 옮긴 모드입니다\n원래 장비는 타입 2(여성용 디자인)인데 고른 장비(가나 갑옷 045-000)는 "
+            "타입 1(남성용 디자인)입니다. 게임에서 그 장비를 타입 1로 만들어 입을 때만 모습이 바뀝니다. 타입 2로 입는다면 "
+            "타입 2인 장비를 고르세요. 모드 수정 → 다른 장비로 옮기기에서 원래 모드를 같은 타입의 장비로 다시 "
+            "옮기세요.\n") in info
+    start = app.info_text.search("다른 타입의 장비로 옮긴 모드입니다", "1.0")
+    assert {"warn", "warn_title"} <= set(app.info_text.tag_names(start))
+    mod.retarget["to"] = "f/045/001"  # the same type
+    app._update_details()
+    assert "다른 타입의 장비로" not in app.info_text.get("1.0", "end")
 
 
 def test_original_off_by_default_only_when_nothing_else_is_lost(env):
@@ -1096,7 +1301,7 @@ def test_another_mod_picked_in_the_window(env, monkeypatch):
         assert part_table(dialog) == [("머리", "옮기지 않음", ""), ("몸통", "옮기지 않음", "")]
         assert dialog.parts_tree.selection() == ("helm", "body")
         # the first mod's sources coming back late do not fill this one's
-        dialog._done("sources", None, ([WEAPON], ["쌍검 모델 00-0029 (쌍검)"], {WEAPON: []}), before)
+        dialog._done("sources", None, ([WEAPON], ["쌍검 모델 00-0029 (쌍검)"], {WEAPON: []}, {WEAPON: None}), before)
         assert dialog.sources == [ARMOR] and list(dialog.source_box.cget("values")) == ["방어구 004-001 (여성)"]
 
         # the same move for this mod: planned for it at once (not waiting for the first mod's), and the first

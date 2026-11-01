@@ -338,6 +338,22 @@ def shown_size(dialog):
     return dialog.winfo_width(), dialog.winfo_height()
 
 
+def wide_list_notes(dialog) -> list[tuple]:
+    """The longest notes under 다른 장비로 옮기기's list that do not fit its column (a label that asks for no width:
+    cut off on the right), with the width each asks and the column's."""
+    page = dialog.pages["retarget"]
+    label, was = page.list_note, page.list_note.cget("text")
+    wide = []
+    for note in ("장비 1000개 (전체 1000개)", page._only_text(2, 999), page._only_text(2, 999, 999),
+                 page._none_text(2, 999)):
+        label.configure(text=note)
+        dialog.update_idletasks()
+        if label.winfo_reqwidth() > label.master.winfo_width():
+            wide.append((note, label.winfo_reqwidth(), label.master.winfo_width()))
+    label.configure(text=was)
+    return wide
+
+
 # ---- the shell -----------------------------------------------------------------------------------------------
 def test_pages_without_tabs_and_the_tools_column(env):
     """The pages are a notebook without tabs: the hidden pages' controls in the top row are unmapped and out of
@@ -533,10 +549,12 @@ def test_fits_the_screens(manager, tmp_path, monkeypatch, theme, screen):
             base = app.theme.fonts["base"]
             if base.measure("가") < base.measure("0"):  # (venv310's Tk here: no font draws Hangul)
                 print("  한글을 그리는 글꼴이 없어 크기는 재기만 했습니다")
-            elif screen in LIMITS:
-                assert size[0] <= LIMITS[screen][0] and size[1] <= LIMITS[screen][1], size
             else:
-                assert size[0] <= 1350, size  # (the target width; the height is only measured)
+                if screen in LIMITS:
+                    assert size[0] <= LIMITS[screen][0] and size[1] <= LIMITS[screen][1], size
+                else:
+                    assert size[0] <= 1350, size  # (the target width; the height is only measured)
+                assert wide_list_notes(dialog) == []
         finally:
             dialog.destroy()
         gc.collect()
@@ -688,7 +706,7 @@ def test_retarget_dialog_reads_through_the_window(env):
         assert dialog._set_source.__func__ is RetargetPage._set_source
         with pytest.raises(AttributeError):
             dialog.no_such_thing
-        dialog._done("sources", None, ([], [], {}), dialog._generation)  # (the page's, by default)
+        dialog._done("sources", None, ([], [], {}, {}), dialog._generation)  # (the page's, by default)
         assert "외형이 없습니다" in dialog.shown_text()
     finally:
         dialog.destroy()

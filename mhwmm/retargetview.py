@@ -122,6 +122,13 @@ def first_name(name: str) -> str:
     return name.split(" · ", 1)[0]
 
 
+def code_text(target: Target, designs) -> str:
+    """The 번호 the lists show: the folder numbers, with the design type of armor the game makes in two ('050-001 ·
+    타입 2'; ``designs``: Target -> 1 or 2, manager.retarget_designs)."""
+    design = designs.get(target)
+    return f"{short_code(target)} · 타입 {design}" if design else short_code(target)
+
+
 def equipment_text(target: Target, names) -> str:
     """'가나 갑옷 (045-002)': equipment by its first name (``names``: target -> the list's name) and numbers."""
     code = short_code(target)
@@ -251,9 +258,15 @@ def options_line(mod) -> str:
     return f"지금 켠 옵션({shown})의 파일만 옮깁니다. 새 모드에는 옵션이 없습니다."
 
 
-# what the page says above its columns: how armor and weapons move
-ARMOR_NOTE = "방어구는 남성용·여성용 파일을 함께 옮깁니다. 남성용은 남성용 장비로, 여성용은 여성용 장비로 갑니다."
+# what the page says above its columns: how armor and weapons move. Armor: both bodies' files of the design go
+# together, each to its body; a piece is made and worn in one of two designs (each in its own folder), and the look
+# shows only on equipment worn in the type the mod was made for (DESIGN_NOTE, the second line; lines short enough
+# for the page on a 1024-pixel screen)
+ARMOR_NOTE = "방어구는 남성·여성 체형 파일을 함께 옮깁니다. 부위마다 타입 1(남성용)·타입 2(여성용) 디자인으로 만들어 입습니다."
+DESIGN_NOTE = "게임에서 그 장비를 원래 모드와 같은 타입으로 입어야 모습이 바뀝니다."
 UNKNOWN_PARTS_NOTE = " 부위를 알 수 없어 모드가 바꾸는 부위를 모두 옮깁니다."
+# the list shows armor of the source's design type (and of one design, or not known) until this is ticked
+OTHER_TYPES = "다른 타입의 장비도 보기"
 WEAPON_NOTE = "무기는 본체와 보조 모델을 함께 옮깁니다. 같은 종류의 무기로만 옮길 수 있습니다."
 # 원래 모드 끄기: what each choice does, and the line for a mod that is off (nothing to switch off)
 OFF_NOTE = ("끄면 원래 장비는 게임 모습으로 돌아가고, 원래 모드가 바꾸던 다른 장비·부위·스크립트도 함께 꺼집니다.\n"
@@ -288,6 +301,7 @@ class RetargetPage(Page):
         # of the equipment, whichever mod asked (kept when another mod is picked)
         self.choices: dict[Target, object] = {}  # source -> [(Target, name)] or the exception, once read
         self.names: dict[Target, str] = {}  # names of the equipment in the lists read so far
+        self.designs: dict[Target, int] = {}  # armor's design types of the lists read so far (1, 2)
         self._reset(None)
 
         self.source_var = tk.StringVar(shell, value="읽는 중...")
@@ -309,9 +323,10 @@ class RetargetPage(Page):
         # rows start selected (a pick goes to every part); keyboard: Tab reaches it, the arrows move the selection
         self.parts_tree = ttk.Treeview(card, columns=("part", "target", "code"), show="headings", height=1,
                                        selectmode="extended", takefocus=True)
-        for col, text, width in (("part", "부위", 64), ("target", "옮길 장비", 110), ("code", "번호", 64)):
+        code = f["base"].measure("000-000 · 타입 0") + px(16)  # (the 번호 columns: armor with its design type)
+        for col, text, width in (("part", "부위", px(64)), ("target", "옮길 장비", px(96)), ("code", "번호", code)):
             self.parts_tree.heading(col, text=text, anchor="w")
-            self.parts_tree.column(col, width=px(width), anchor="w", stretch=col == "target")
+            self.parts_tree.column(col, width=width, anchor="w", stretch=col == "target")
         self.parts_tree.tag_configure("odd", background=p["row_alt"])
         self.parts_tree.tag_configure("none", foreground=p["muted"])
         parts_bar = ttk.Scrollbar(card, orient="vertical", command=self.parts_tree.yview)
@@ -328,7 +343,17 @@ class RetargetPage(Page):
 
         middle = ttk.Frame(columns)
         middle.pack(side="left", fill="both", expand=True, padx=(px(16), 0))
-        ttk.Label(middle, text="옮길 장비", style="DialogSection.TLabel").pack(anchor="w", pady=(0, px(2)))
+        # beside the column's title, 다른 타입의 장비도 보기: there only when the source's design type is known and the
+        # list has the other type too (the row as high either way: the window keeps its size); per page, off again
+        # for another mod
+        head = ttk.Frame(middle)
+        title = ttk.Label(head, text="옮길 장비", style="DialogSection.TLabel")
+        title.pack(side="left")
+        self.other_var = tk.BooleanVar(shell, value=False)
+        self.other_check = t.checkbutton(head, OTHER_TYPES, self.other_var, command=self._fill_list)
+        head.configure(height=max(title.winfo_reqheight(), self.other_check.winfo_reqheight()), width=1)
+        head.pack_propagate(False)
+        head.pack(fill="x", pady=(0, px(2)))
         # which rows of the table the pick goes to (one line: the window does not grow while rows are clicked)
         hints = [f"'{PARTS_TITLE}'에서 부위를 고르세요", "이 무기의 모습을 입힐 무기를 고르세요",
                  "모든 부위에 입힐 장비를 고르세요", f"부위 {len(ARMOR_PARTS)}개에 입힐 장비를 고르세요"]
@@ -343,9 +368,9 @@ class RetargetPage(Page):
         card = t.mark(tk.Frame(middle), "card")
         card.pack(fill="both", expand=True)
         self.tree = ttk.Treeview(card, columns=("name", "code"), show="headings", height=1, selectmode="browse")
-        for col, text, width, anchor in (("name", "장비", 210, "w"), ("code", "번호", 70, "w")):
-            self.tree.heading(col, text=text, anchor=anchor)
-            self.tree.column(col, width=px(width), anchor=anchor, stretch=col == "name")
+        for col, text, width in (("name", "장비", px(140)), ("code", "번호", code)):
+            self.tree.heading(col, text=text, anchor="w")
+            self.tree.column(col, width=width, anchor="w", stretch=col == "name")
         self.tree.tag_configure("odd", background=p["row_alt"])
         bar = ttk.Scrollbar(card, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=autohide(bar, side="right", fill="y"))
@@ -355,8 +380,8 @@ class RetargetPage(Page):
         # arrows move away from it, and its Return only opens tree items)
         for key in ("<Down>", "<Up>", "<Return>", "<KP_Enter>"):
             self.tree.bind(key, self._key_in_list)
-        self.list_note = steady(middle, ["장비 목록을 읽는 중...", "장비 1000개 (전체 1000개)"], px(290),
-                                style="Muted.TLabel", font=f["small"])
+        notes = ["장비 목록을 읽는 중...", "장비 1000개 (전체 1000개)", self._only_text(2, 999), self._none_text(2, 999)]
+        self.list_note = steady(middle, notes, px(290), style="Muted.TLabel", font=f["small"])
         self.list_note.master.pack(fill="x", pady=(px(4), 0))
 
         right = ttk.Frame(columns)
@@ -389,8 +414,9 @@ class RetargetPage(Page):
         self.options_note = steady(frame, [options_line(shell.manager.get(i)) for i in shell.mod_ids], wrap,
                                    style="Muted.TLabel")
         self.options_note.master.pack(fill="x", before=columns)
-        self.kind_note = steady(frame, [ARMOR_NOTE, ARMOR_NOTE + UNKNOWN_PARTS_NOTE, WEAPON_NOTE], wrap,
-                                style="Muted.TLabel", font=f["small"])
+        armor = f"{ARMOR_NOTE}\n{DESIGN_NOTE}"
+        self.kind_note = steady(frame, [armor, armor + UNKNOWN_PARTS_NOTE, WEAPON_NOTE], wrap, style="Muted.TLabel",
+                                font=f["small"])
         self.kind_note.master.pack(fill="x", before=columns)
 
         # 원래 모드 끄기: on only when the new mod holds everything the original changes but the original
@@ -428,6 +454,9 @@ class RetargetPage(Page):
         self.wanted = source  # picked once the sources are known (when the mod changes it)
         self.sources: list[Target] = []
         self.parts_of: dict[Target, list[str]] = {}
+        # the design type of the mod's files of each source (manager.retarget_design_of: of files a move put there
+        # before, that of the equipment they came from; None: not known, not armor); the list shows that type
+        self.made_as: dict[Target, int | None] = {}
         self.source: Target | None = None
         self.new_names: dict[object, str] = {}  # what the new mod would be called (manager.retarget_name), by move
         self.part_rows: list[str] = []  # the table's rows: armor parts (ARMOR_PARTS order), WEAPON_ROW or ALL_ROW
@@ -447,6 +476,7 @@ class RetargetPage(Page):
         self._reset(self.shell.initial_source)
         self.shell.initial_source = None
         self.off_var.set(False)
+        self.other_var.set(False)
         self.notes = self._edit_notes(snap)
         self.options_note.configure(text=options_line(self.mod))
         self.source_box.configure(values=(), state="disabled")
@@ -460,6 +490,7 @@ class RetargetPage(Page):
         self.pick_hint.configure(text="")
         self.tree.delete(*self.tree.get_children())
         self.list_note.configure(text="")
+        self._place_other(False)
         self._place_off()
         self._show([(self._reading, ("muted",))])
         self._reading = "장비 정보를 읽는 중..."
@@ -578,7 +609,8 @@ class RetargetPage(Page):
             except Exception as exc:
                 log.info("장비 이름을 읽지 못했습니다: %s", exc)
                 catalog = None
-            return sources, [source_label(s, catalog) for s in sources], {s: source_parts(scan, s) for s in sources}
+            return (sources, [source_label(s, catalog) for s in sources], {s: source_parts(scan, s) for s in sources},
+                    {s: m.retarget_design_of(mod_id, s) for s in sources})
 
         self._run("sources", work)
 
@@ -587,7 +619,7 @@ class RetargetPage(Page):
             self.source_var.set("")
             self._show([("옮길 수 있는 장비를 찾지 못했습니다\n", ("heading_error",)), (str(result), ("error",))])
             return
-        self.sources, labels, self.parts_of = result
+        self.sources, labels, self.parts_of, self.made_as = result
         if not self.sources:
             self.source_var.set("")
             self._show([("이 모드에는 다른 장비로 옮길 수 있는 방어구나 무기의 외형이 없습니다.", ())])
@@ -605,7 +637,13 @@ class RetargetPage(Page):
         self._fill_rows()
         if source not in self.choices:
             self.choices[source] = None  # being read
-            self._run("choices", lambda m=self.manager: list(m.retarget_choices(source)), source)
+            m = self.manager
+
+            def work():  # the list and the design types (of armor: the game's catalog, read once)
+                choices = list(m.retarget_choices(source))
+                return choices, m.retarget_designs(target for target, _name in choices)
+
+            self._run("choices", work, source)
         if self.search_var.get():
             self.search_var.set("")  # (fills the list)
         else:
@@ -622,7 +660,7 @@ class RetargetPage(Page):
         self.assigned = {}
         if self.source.kind == "armor":
             self.part_rows = list(self.parts_of.get(self.source) or []) or [ALL_ROW]
-            note = ARMOR_NOTE
+            note = f"{ARMOR_NOTE}\n{DESIGN_NOTE}"
             if self.part_rows == [ALL_ROW]:
                 note += UNKNOWN_PARTS_NOTE
         else:
@@ -645,7 +683,7 @@ class RetargetPage(Page):
                 values, tags = (row_label(row), NOT_MOVED, ""), ("none",)
             else:
                 name = first_name(self.names.get(target) or "") or short_code(target)
-                values, tags = (row_label(row), name, short_code(target)), ()
+                values, tags = (row_label(row), name, code_text(target, self.designs)), ()
             self.parts_tree.item(row, values=values, tags=(*tags, "odd") if i % 2 else tags)
 
     def selected_rows(self) -> list[str]:
@@ -728,42 +766,82 @@ class RetargetPage(Page):
 
     # ---- 옮길 장비
     def _choices_ready(self, source: Target, result):
-        self.choices[source] = result
         if not isinstance(result, Exception):
+            result, designs = result
             self.names.update(result)
+            self.designs.update(designs)
+        self.choices[source] = result
         if source == self.source:
             self._fill_list()
             self._show_rows()
 
+    @staticmethod
+    def _only_text(design: int, n: int, total: int | None = None) -> str:
+        """The list's note while it shows only the source's design type: ``n`` shown, of ``total`` (a search)."""
+        return f"타입 {design} 장비 {n}개 " + (f"(전체 {total}개)" if total else f"(원래 모드가 타입 {design} 디자인)")
+
+    @staticmethod
+    def _none_text(design: int, hidden: int) -> str:
+        """The list's note when the search finds only equipment of the other design type (short: the column is
+        narrow)."""
+        return f"타입 {design}에는 없고 다른 타입에 {hidden}개 있습니다"
+
     def _fill_list(self):
+        """The list of the source's equipment: of armor whose design type is known only that type (and one design
+        or not known) unless 다른 타입의 장비도 보기 is ticked, and of those what the search finds."""
         if self.closed:
             return
         self.tree.delete(*self.tree.get_children())
         self.rows = {}
         choices = self.choices.get(self.source) if self.source is not None else []
-        if choices is None:
-            self.list_note.configure(text="장비 목록을 읽는 중...")
+        if choices is None or isinstance(choices, Exception):
+            self._place_other(False)
+            self.list_note.configure(text="장비 목록을 읽는 중..." if choices is None else
+                                     f"장비 목록을 읽지 못했습니다: {choices}")
             return
-        if isinstance(choices, Exception):
-            self.list_note.configure(text=f"장비 목록을 읽지 못했습니다: {choices}")
-            return
+        own = self.made_as.get(self.source)
+
+        def other(target: Target) -> bool:  # of the other design type (one design or not known: as the mod's)
+            return own is not None and self.designs.get(target, own) != own
+
+        others = any(other(target) for target, _name in choices)
+        self._place_other(others)
+        only = others and not self.other_var.get()
+        # the mod's type first, each by name (retarget_choices puts the source's first: files moved there before
+        # are of where they came from)
+        pool = sorted(((target, name) for target, name in choices if not only or not other(target)),
+                      key=lambda choice: (other(choice[0]), choice[1].casefold(), choice[0]))
         query = self.search_var.get().strip().casefold()
-        shown = [(target, name) for target, name in choices
-                 if not query or query in f"{name} {short_code(target)} {target.key}".casefold()]
+
+        def found(target: Target, name: str) -> bool:
+            return not query or query in f"{name} {code_text(target, self.designs)} {target.key}".casefold()
+
+        shown = [(target, name) for target, name in pool if found(target, name)]
         for i, (target, name) in enumerate(shown):
             iid = str(i)
             self.rows[iid] = target
-            self.tree.insert("", "end", iid=iid, values=(name, short_code(target)), tags=("odd",) if i % 2 else ())
+            self.tree.insert("", "end", iid=iid, values=(name, code_text(target, self.designs)),
+                             tags=("odd",) if i % 2 else ())
         if shown:  # the row the keyboard starts from (Tk's keys do nothing without one): the one shown selected
             self.tree.focus("0")
         self._highlight()
+        hidden = sum(1 for target, name in choices if found(target, name)) - len(shown) if only else 0
         if not choices:
             note = "옮길 수 있는 장비가 없습니다."
         elif not shown:
-            note = "검색에 맞는 장비가 없습니다."
+            note = self._none_text(own, hidden) if hidden else "검색에 맞는 장비가 없습니다."
+        elif only:
+            note = self._only_text(own, len(shown), len(pool) if len(shown) < len(pool) else None)
         else:
-            note = f"장비 {len(shown)}개" + (f" (전체 {len(choices)}개)" if len(shown) < len(choices) else "")
+            note = f"장비 {len(shown)}개" + (f" (전체 {len(pool)}개)" if len(shown) < len(pool) else "")
         self.list_note.configure(text=note)
+
+    def _place_other(self, there: bool):
+        """다른 타입의 장비도 보기 beside the title of the list, or not (its row stays as high)."""
+        if there and not self.other_check.winfo_manager():
+            self.other_check.pack(side="right")
+        elif not there and self.other_check.winfo_manager():
+            self.other_check.pack_forget()
 
     def _select_row(self, iid: str):
         self.tree.focus(iid)

@@ -21,7 +21,7 @@ import unicodedata
 import urllib.parse
 import uuid
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -42,7 +42,7 @@ from .equip import scan as equip_scan
 from .equip import selftest as equip_selftest
 from .equip import tex as equip_tex
 from .equip import userdata as equip_userdata
-from .equip.model import ARMOR_PARTS, BODIES, PART_LABELS, WEAPON_PARTS, Target, fallback_label
+from .equip.model import ARMOR_PARTS, BODIES, PART_LABELS, WEAPON_PARTS, Target, fallback_label, parse_armor_key
 from .equip.paths import normalize as normalize_path
 from .matfix import MatfixError, rsz
 from .matfix.donors import candidate_paths
@@ -72,6 +72,10 @@ OPTION_PREVIEWS = "previews"  # per mod: the pictures of its options, named afte
 # 다른 장비로 옮기기 of an armor key without its body ("004/001"): its recipe could not be read afterwards
 RETARGET_BODY = "방어구는 체형까지 적어 주세요 (예: armor/f/087/000)"
 RETARGET_NAMED = 3  # the name of a mod moved part by part to more pieces of equipment says "<the first> 외 N부위"
+# an armor piece is made and worn in one of two designs whatever the hunter's body (the catalog's "design": 타입 1
+# the male one, 타입 2 the female one, each in its own folder): moved to the other type's folder a look shows only
+# on the equipment made in that type
+DESIGN_WORDS = {1: "남성용 디자인", 2: "여성용 디자인"}
 MAX_ARCHIVE_DIRS = 8
 # Version of the check/repair rules: records made with older rules count as unchecked, so every
 # mod is checked again (and repairs offered again) after an update. Raise it whenever a change
@@ -243,6 +247,75 @@ def _chained_recipe(first: dict, then: dict, kept=()) -> dict:
     if not moves and not pak_moves:  # every file back where it came from (or never moved)
         return {}
     return {**then, "from": origin.key, "to": to, "parts": list(chained), "moves": moves, "pak_moves": pak_moves}
+
+
+def _designs(catalog, targets) -> dict[Target, int]:
+    """The design type (1 or 2) of each armor Target among ``targets`` (as given) that the catalog lists with
+    two designs; one of a series with one folder for both (single_design), anything but armor and what the
+    catalog does not know are left out ({} without a catalog: the folder digits do not say it)."""
+    out: dict[Target, int] = {}
+    for t in targets if catalog is not None else ():
+        if t.kind != "armor" or t in out:
+            continue
+        entry = catalog.entry(t)
+        design = entry.get("design") if entry else None
+        if design in DESIGN_WORDS and not entry.get("single_design"):
+            out[t] = design
+    return out
+
+
+def _design_origin(recipe, source: Target) -> Target:
+    """The equipment whose design a mod's files of armor ``source`` are: for files a 다른 장비로 옮기기 put there
+    (``recipe``: the mod's Mod.retarget, ``source`` where its "to" or a part's took them), the equipment they came
+    from (its "from": for a mod moved again the first, as retarget_mismatch compares); else ``source``."""
+    if source.kind != "armor" or not isinstance(recipe, dict) or recipe.get("kind") != "armor":
+        return source
+    try:
+        to = recipe["to"]
+        keys = to.values() if isinstance(to, dict) else [to]
+        ends = {equip_retarget.Slot.of(Target("armor", str(key))) for key in keys}
+        origin = Target("armor", str(recipe["from"]))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return source
+    slot = equip_retarget.Slot.of(source)
+    return origin if slot is not None and slot in ends and equip_retarget.Slot.of(origin) is not None else source
+
+
+def _design_notes(catalog, source: Target, target, origin: Target | None = None) -> list[str]:
+    """What plan.notes says of armor moved to equipment of the other design type: one sentence per target
+    (``target``: one Target or {part: Target}) whose type and the source's are both known and differ, the target
+    named by its first name and numbers ("가나 갑옷 050-000"; the parts going to it first for a map). A note, not
+    an error: worn in that type it is what the user wants. ``origin``: where ``source``'s files came from when a
+    move put them there (_design_origin): its type is compared, and it is named (the window's 원래 장비 is
+    ``source``)."""
+    if source.kind != "armor":
+        return []
+    groups: dict[Target, list[str]] = {}
+    if isinstance(target, Mapping):
+        for part, t in target.items():
+            groups.setdefault(t.item, []).append(part)
+    else:
+        groups[target.item] = []
+    first = (origin or source).item
+    designs = _designs(catalog, [first, *groups])
+    a = designs.get(first)
+
+    def label(t: Target) -> str:
+        _body, model, folder = parse_armor_key(t.key)
+        names = catalog.names(t)
+        return f"{names[0]} {model:03d}-{folder:03d}" if names else f"{model:03d}-{folder:03d}"
+
+    was = "원래 장비" if first == source.item else f"이 모드를 옮겨 오기 전의 장비({label(first)})"
+    notes = []
+    for t, parts in groups.items():
+        b = designs.get(t)
+        if a is None or b is None or a == b:
+            continue
+        named = f"{' · '.join(PART_LABELS.get(p, p) for p in parts)}: {label(t)}" if parts else label(t)
+        notes.append(f"{was}는 타입 {a}({DESIGN_WORDS[a]})인데 고른 장비({named})는 "
+                     f"타입 {b}({DESIGN_WORDS[b]})입니다. 게임에서 그 장비를 타입 {b}로 만들어 입을 때만 모습이 "
+                     f"바뀝니다. 타입 {a}로 입는다면 타입 {a}인 장비를 고르세요.")
+    return notes
 
 
 def _retarget_target(source: Target, target, parts=None):
@@ -2672,7 +2745,8 @@ class ModManager:
     def retarget_choices(self, source: Target, progress: ProgressFn | None = None) -> list[tuple[Target, str]]:
         """(equipment, name) a mod of ``source`` can be moved to, by name: the game's equipment of the same
         kind (armor: the same body; weapons: the same type) from the catalog, all its names in one (without
-        a game, the bundled path list's with numbers). Thread-safe; the catalog may take a while the
+        a game, the bundled path list's with numbers); armor of the source's design type (retarget_designs; one
+        design or not known too) before that of the other. Thread-safe; the catalog may take a while the
         first time."""
         slot = equip_retarget.Slot.of(source)
         if slot is None:
@@ -2692,7 +2766,30 @@ class ModManager:
             if other is not None and equip_retarget.why_not(slot, other) is None:
                 names = list(dict.fromkeys(catalog.names(target))) if catalog is not None else []
                 out.append((target, " · ".join(names) or fallback_label(target)))
-        return sorted(out, key=lambda choice: (choice[1].casefold(), choice[0]))
+        designs = _designs(catalog, [source.item, *(target for target, _name in out)])
+        own = designs.get(source.item)
+
+        def order(choice):  # (the other type after; one design or not known: as the source's)
+            return own is not None and designs.get(choice[0], own) != own, choice[1].casefold(), choice[0]
+
+        return sorted(out, key=order)
+
+    def retarget_designs(self, targets: Iterable[Target]) -> dict[Target, int]:
+        """The design type (DESIGN_WORDS: 1 or 2) of each armor Target among ``targets`` (as given) that the
+        game makes in two designs, from the catalog; one design folder for both (single_design), anything but
+        armor and what the catalog does not know are left out, and everything without a game ({}: the folder
+        digits do not say it). Thread-safe: reads the catalog as retarget_choices does (on a worker thread)."""
+        return _designs(self._retarget_catalog(), targets)
+
+    def retarget_design_of(self, mod_id: str, source: Target) -> int | None:
+        """The design type (DESIGN_WORDS: 1 or 2) of mod ``mod_id``'s files of armor ``source``, None when not known
+        (retarget_designs): of the equipment they came from when a 다른 장비로 옮기기 put them there (the mod's recipe,
+        Mod.retarget: what plan_retarget's note and retarget_mismatch compare), else the source's own; the window's
+        list shows that type. Thread-safe as retarget_designs."""
+        if source.kind != "armor":
+            return None
+        origin = _design_origin(self.get(mod_id).retarget, source)
+        return self.retarget_designs([origin]).get(origin)
 
     def plan_retarget(self, mod_id: str, source: Target, target: Target | Mapping[str, Target], parts=None,
                       files: dict | None = None) -> equip_retarget.Plan:
@@ -2746,7 +2843,12 @@ class ModManager:
         except Exception as exc:  # the target is then not checked (the plan says so)
             log.warning("게임 파일을 읽지 못해 옮길 장비를 확인하지 않습니다: %s", exc)
             game = None
-        return equip_retarget.plan(items, a, b, parts, game), items
+        found = equip_retarget.plan(items, a, b, parts, game)
+        if source.kind == "armor":  # another design type: the game shows it only on what is made in that type (files
+            # a move put here before: the type of where they came from, as the new mod's info tab will compare)
+            origin = _design_origin(self.get(mod_id).retarget, source)
+            found.notes += _design_notes(self._retarget_catalog(), source, target, origin)
+        return found, items
 
     def _retarget_catalog(self, progress: ProgressFn | None = None):
         try:
@@ -2754,6 +2856,32 @@ class ModManager:
         except Exception as exc:  # names are only a help: numbers then
             log.warning("장비 이름을 읽지 못했습니다: %s", exc)
             return None
+
+    def retarget_mismatch(self, mod_id: str) -> str:
+        """For a mod 다른 장비로 옮기기 made of armor (Mod.retarget) that went to equipment of another design type
+        than the original (its "from": for a mod moved again the first, as the plan compared): the plan's note
+        (_design_notes, a sentence per target); "" for any other mod, a weapon, a recipe that does not read and
+        types not known. Never builds the catalog or reads its cache: only the catalog already read ("" while it
+        is not, or while a worker has it: GUI thread)."""
+        recipe = self.get(mod_id).retarget
+        if not recipe or recipe.get("kind") != "armor":
+            return ""
+        if not self._equip_lock.acquire(blocking=False):
+            return ""  # being read right now (the info tab is shown again once that is done)
+        try:
+            version, loaded = self._equip_catalog or ("", None)
+            catalog = loaded if version and version == self.game_version() else None
+        finally:
+            self._equip_lock.release()
+        if catalog is None:
+            return ""
+        try:
+            to = recipe["to"]
+            target = {str(part): Target("armor", str(key)) for part, key in to.items()} if isinstance(to, dict) \
+                else Target("armor", str(to))
+            return " ".join(_design_notes(catalog, Target("armor", str(recipe["from"])), target))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return ""
 
     def retarget_name(self, mod_id: str, target: Target | Mapping[str, Target],
                       progress: ProgressFn | None = None) -> str:

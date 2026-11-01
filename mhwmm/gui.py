@@ -92,6 +92,8 @@ RETARGET_ACTION = RETARGET_TITLE + "..."  # the 장비 외형 window's link (to 
 # (다른 장비로 옮기기): modtool.ModToolDialog, opened from the toolbar, the list's context menu and the info tab
 MOD_TOOL_TITLE = "모드 수정"
 MOD_TOOL_ACTION = MOD_TOOL_TITLE + "..."
+# the info tab of a mod moved to armor of the other design type (ModManager.retarget_mismatch): what to do
+RETARGET_AGAIN = f"{MOD_TOOL_TITLE} → {RETARGET_TITLE}에서 원래 모드를 같은 타입의 장비로 다시 옮기세요."
 REAPPLY_TRIES = 2  # 모드 수정 edits built again for a mod at most this often after a change (_reapply_soon)
 
 KIND_SHORT = {"reframework": "REF", "pak": "PAK", "loose": "루스", "script": "스크립트", "dll": "DLL", "other": "기타"}
@@ -4723,6 +4725,10 @@ class App:
                         f"멈추면 이 모드를 끄고 모드 업데이트를 확인하세요.\n{shown}{more}\n", "warn"),
                        ("진단 파일 저장", ("warn", "link", "matfix_report")),
                        (" — 모드 파일, 게임 원본 파일, 점검 결과를 zip 하나로 저장합니다\n", "warn")]
+        mismatch = m.retarget_mismatch(mod.id)  # (from the catalog already read: none until then)
+        if mismatch:
+            chunks += [("\n", None), ("다른 타입의 장비로 옮긴 모드입니다\n", ("warn", "warn_title")),
+                       (f"{mismatch} {RETARGET_AGAIN}\n", "warn")]
         if mod.needs_option:
             chunks += [("\n", None), ("옵션을 활성화해 주세요\n", ("warn", "warn_title")),
                        ("이 모드에는 옵션이 여러 개 있습니다. '옵션' 탭에서 사용할 옵션을 켜기 전에는 "

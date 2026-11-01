@@ -739,9 +739,12 @@ def cmd_retarget(manager: ModManager, args) -> int:
         catalog = manager.equipment_catalog(progress)
     except Exception:  # names are only a help
         catalog = None
+    # armor's design type, as the window shows it (a move to the other type: the plan's note says so)
+    designs = manager.retarget_designs([source, *(target.values() if isinstance(target, dict) else [target])])
 
     def label(t) -> str:
-        return f"{(catalog.name(t) if catalog is not None else '') or fallback_label(t)} ({t.kind}/{t.key})"
+        design = f" · 타입 {designs[t]}" if t in designs else ""
+        return f"{(catalog.name(t) if catalog is not None else '') or fallback_label(t)} ({t.kind}/{t.key}{design})"
 
     plan = manager.plan_retarget(mod.id, source, target, parts)
     if isinstance(target, dict):
